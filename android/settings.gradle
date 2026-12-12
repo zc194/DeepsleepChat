@@ -3,9 +3,9 @@ pluginManagement {
         // 国内镜像优先，google()/mavenCentral() 作为兜底：
         // dl.google.com 在部分网络下会长时间超时，放前面会拖慢甚至阻断首次构建。
         // 如需完全走官方源，删掉下面三个 maven 块即可。
-        maven { url 'https://maven.aliyun.com/repository/google' }
-        maven { url 'https://maven.aliyun.com/repository/public' }
-        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+
+
+
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -15,8 +15,8 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        maven { url 'https://maven.aliyun.com/repository/google' }
-        maven { url 'https://maven.aliyun.com/repository/public' }
+
+
         google()
         mavenCentral()
     }

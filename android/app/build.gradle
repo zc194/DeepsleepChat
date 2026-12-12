@@ -18,11 +18,11 @@ android {
     compileSdk 35
 
     defaultConfig {
-        applicationId 'com.deepseekchat.demo'
+        applicationId 'com.deepseekchat.amber'
         minSdk 26
         targetSdk 34
-        versionCode 12
-        versionName '1.5.1'
+        versionCode 13
+        versionName '1.5.1-amber.1'
     }
 
     signingConfigs {

@@ -39,7 +39,7 @@ type UpdateState = {
 /** 延迟读取：WebView 在页面脚本执行前注入，这里仍按调用时取，避免模块加载顺序的影响 */
 const host = () => (window as unknown as { AndroidHost?: HostUpdate }).AndroidHost
 
-const RELEASES_API = 'https://api.github.com/repos/NyaNyaMan/DeepsleepChat/releases/latest'
+const RELEASES_API = 'https://api.github.com/repos/zc194/DeepsleepChat/releases/latest'
 /** 自动检查的间隔，手动点按钮不受限制 */
 const CHECK_INTERVAL = 24 * 60 * 60 * 1000
 const CHECKED_AT_KEY = 'chat-demo:update-checked-at'
@@ -145,6 +145,10 @@ export const checkForUpdate = async (manual = false): Promise<void> => {
     const response = await httpText(RELEASES_API, {
       headers: { Accept: 'application/vnd.github+json' },
     })
+    if (response.status === 404) {
+      setPhase('latest', { version: null, url: null })
+      return
+    }
     if (!response.ok) {
       throw new Error(`GitHub ${response.status}`)
     }
