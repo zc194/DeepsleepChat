@@ -115,3 +115,34 @@ export const selectVersion = (original: Session, messageId: string): Session => 
     ),
   }
 }
+
+// 删除单条消息，子节点接到原父节点；其余版本和文本原样保留。
+export const deleteMessageNode = (original: Session, messageId: string): Session => {
+  const session = normalizeSession(original)
+  const target = session.messages.find((item) => item.id === messageId)
+  if (!target) {
+    return original
+  }
+  const parentId = target.parentId ?? null
+  const children = session.messages.filter((item) => item.parentId === messageId)
+  const siblings = session.messages.filter((item) => item.id !== messageId && item.parentId === parentId)
+  const replacement =
+    children.find((item) => item.id === target.selectedChildId)?.id ??
+    siblings.at(-1)?.id ??
+    children.at(-1)?.id
+  return {
+    ...session,
+    rootMessageId: session.rootMessageId === messageId ? replacement ?? null : session.rootMessageId,
+    messages: session.messages.filter((item) => item.id !== messageId).map((item) => {
+      const parentChanged = item.parentId === messageId
+      const selectionChanged = item.selectedChildId === messageId
+      return parentChanged || selectionChanged
+        ? {
+            ...item,
+            ...(parentChanged ? { parentId } : {}),
+            ...(selectionChanged ? { selectedChildId: replacement } : {}),
+          }
+        : item
+    }),
+  }
+}

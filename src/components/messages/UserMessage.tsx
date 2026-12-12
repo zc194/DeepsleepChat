@@ -2,8 +2,7 @@ import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
 import { memo, useLayoutEffect, useRef, useState } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
-import { IconEditOutline16 } from '../base/icons.js'
-import { editMessage, retryUpload } from '../../services/chat/store.js'
+import { editMessage, editUserMessageOnly, retryUpload } from '../../services/chat/store.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type { UserMessage as UserMessageType } from '../../services/chat/types.js'
 import { Button } from '../base/Button.js'
@@ -16,6 +15,7 @@ import {
 } from './BranchSwitcher.js'
 import { MessageFile } from './MessageFile.js'
 import { CopyButton } from './CopyButton.js'
+import { DeleteMessageButton, PencilIcon, PencilSendIcon } from './MessageActions.js'
 import styles from './UserMessage.module.css'
 
 export const UserMessage = memo(function UserMessage({
@@ -39,7 +39,7 @@ export const UserMessage = memo(function UserMessage({
   onSelectVersion: SelectMessageVersion
 }) {
   const t = useTranslate()
-  const [editing, setEditing] = useState(false)
+  const [editing, setEditing] = useState<'local' | 'send' | null>(null)
   const [draft, setDraft] = useState(message.content)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const isMobile = useIsMobile()
@@ -53,10 +53,13 @@ export const UserMessage = memo(function UserMessage({
     }
   }, [editing, draft])
 
-  const sendEdit = () => {
-    if (canSend && ensureApiKey() && editMessage(sessionId, message.id, draft.trim())) {
+  const finishEdit = () => {
+    const saved = editing === 'local'
+      ? !busy && editUserMessageOnly(sessionId, message.id, draft)
+      : canSend && ensureApiKey() && editMessage(sessionId, message.id, draft.trim())
+    if (saved) {
       stopReadAloud()
-      setEditing(false)
+      setEditing(null)
     }
   }
 
@@ -94,19 +97,19 @@ export const UserMessage = memo(function UserMessage({
                 return
               }
               if (event.key === 'Escape') {
-                setEditing(false)
+                setEditing(null)
               } else if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !isMobile) {
                 event.preventDefault()
-                sendEdit()
+                finishEdit()
               }
             }}
           />
           <div className={styles.editorActions}>
-            <Button size="s" variant="outlined" onClick={() => setEditing(false)}>
+            <Button size="s" variant="outlined" onClick={() => setEditing(null)}>
               {t('cancel')}
             </Button>
-            <Button size="s" disabled={!canSend} onClick={sendEdit}>
-              {t('send')}
+            <Button size="s" disabled={editing === 'local' ? busy : !canSend} onClick={finishEdit}>
+              {t(editing === 'local' ? 'saveUserEdit' : 'send')}
             </Button>
           </div>
         </div>
@@ -117,15 +120,26 @@ export const UserMessage = memo(function UserMessage({
             <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
               {message.content ? <CopyButton text={message.content} /> : null}
               <IconButton
-                icon={<IconEditOutline16 />}
-                tooltip={t('editMessage')}
+                icon={<PencilIcon />}
+                tooltip={t('editWithoutSend')}
                 tooltipPlacement="bottom"
                 disabled={busy}
                 onClick={() => {
                   setDraft(message.content)
-                  setEditing(true)
+                  setEditing('local')
                 }}
               />
+              <IconButton
+                icon={<PencilSendIcon />}
+                tooltip={t('editAndSend')}
+                tooltipPlacement="bottom"
+                disabled={busy}
+                onClick={() => {
+                  setDraft(message.content)
+                  setEditing('send')
+                }}
+              />
+              <DeleteMessageButton sessionId={sessionId} messageId={message.id} disabled={busy} />
             </div>
             <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
           </div>

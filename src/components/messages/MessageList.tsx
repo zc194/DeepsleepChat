@@ -165,6 +165,7 @@ export const MessageList = ({
                   sessionId={session.id}
                   message={message}
                   isLast={index === lastIndex}
+                  canGenerate={messages[index - 1]?.role === 'user'}
                   streaming={streaming && index === lastIndex}
                   busy={streaming}
                   versions={versions.get(message.id) ?? EMPTY_VERSIONS}

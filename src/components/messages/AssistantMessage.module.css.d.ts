@@ -14,5 +14,7 @@ declare const styles: {
   readonly editedLabel: string
   readonly editHint: string
   readonly editTextarea: string
+  readonly editField: string
+  readonly continueArmed: string
 }
 export = styles

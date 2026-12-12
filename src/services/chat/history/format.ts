@@ -29,6 +29,8 @@ export type SessionFile = {
   id: string
   title: string | null
   pinned: boolean
+  /** 单条删除后允许同角色相邻、助手作为根；仅 DeepSleep 扩展归档。 */
+  amber_relaxed_tree?: boolean
   /** 用户当前停留的消息，线性化消息树的唯一依据 */
   current_message_id: number
   inserted_at: Iso8601Utc

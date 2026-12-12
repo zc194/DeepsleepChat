@@ -95,7 +95,7 @@
 .actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   opacity: 0;
   transition: opacity var(--ds-transition-duration) var(--ds-ease-in-out);
 }
@@ -156,8 +156,8 @@
   display: block;
   box-sizing: border-box;
   width: 100%;
-  min-height: min(220px, 35dvh);
-  max-height: 45dvh;
+  min-height: min(110px, 20dvh);
+  max-height: 28dvh;
   resize: vertical;
   padding: 10px;
   border: 1px solid var(--dsw-alias-border-l2);
@@ -173,4 +173,16 @@
   .actions {
     opacity: 1;
   }
+}
+
+.editField {
+  display: block;
+  margin: 8px 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}
+.continueArmed {
+  color: #2563eb !important;
+  background: rgba(37, 99, 235, 0.09) !important;
+  border-radius: 9px !important;
 }

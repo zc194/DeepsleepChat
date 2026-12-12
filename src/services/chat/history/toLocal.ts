@@ -252,8 +252,11 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
     const parent = parent_id === null ? undefined : byId.get(parent_id)
     if (
       byId.has(id) ||
-      (parent_id === null ? message.role !== 'USER' : !parent) ||
-      (parent && parent.role === (message.role === 'USER' ? 'user' : 'assistant'))
+      (parent_id !== null && !parent) ||
+      (!file.amber_relaxed_tree && (
+        (parent_id === null && message.role !== 'USER') ||
+        (parent && parent.role === (message.role === 'USER' ? 'user' : 'assistant'))
+      ))
     ) {
       fail('backupInvalidBranches')
     }

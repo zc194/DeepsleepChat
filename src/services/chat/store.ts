@@ -8,7 +8,7 @@ import { useSettings } from '../settings.js'
 import { generatedImageName, imageUrlToBlob } from '../image.js'
 import { learnFromTurn } from '../memory.js'
 import { buildSystemPrompt } from '../personalization.js'
-import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
+import { appendBranch, deleteMessageNode, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
 import {
   clearAllDrafts,
@@ -22,7 +22,8 @@ import {
   applyEvent,
   canContinueReply,
   canEditReply,
-  getContextRounds,
+  getContextUsers,
+  getContinuationMode,
   getReplyText,
   settleReply,
   toRequestMessages,
@@ -809,38 +810,90 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
   return true
 }
 
-/** 本地手动编辑为同父的新版本；旧回答、工具结果和后续分支均保留。 */
-export const editAssistantReply = (sessionId: string, messageId: string, content: string): boolean => {
+/** 保存用户消息，不调用 API，不改变后续消息和分支。 */
+export const editUserMessageOnly = (sessionId: string, messageId: string, content: string): boolean => {
   if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
     return false
   }
   const session = getSession(sessionId)
-  if (!session || !content.trim()) {
+  if (!session || !getVisibleMessages(session).some((item) => item.id === messageId && item.role === 'user')) {
+    return false
+  }
+  updateSession(sessionId, (current) => ({
+    ...current,
+    updatedAt: Date.now(),
+    messages: current.messages.map((item) =>
+      item.id === messageId && item.role === 'user' ? { ...item, content } : item
+    ),
+  }))
+  persist(sessionId)
+  return true
+}
+
+/** 仅本次运行中的自动唤起状态；不写入历史归档。 */
+const autoArmedReplies = new Set<string>()
+export const isAutoArmedReply = (messageId: string) => autoArmedReplies.has(messageId)
+export const clearAutoArmedReply = (messageId: string) => autoArmedReplies.delete(messageId)
+
+/** 编辑为同父新版本，旧回答及后续分支保留。思考签名不伪造。 */
+export const editAssistantReply = (
+  sessionId: string, messageId: string, reasoning: string, content: string
+): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
+    return false
+  }
+  const session = getSession(sessionId)
+  if (!session) {
     return false
   }
   const path = getVisibleMessages(session)
   const index = path.findIndex((item) => item.id === messageId)
   const previous = path[index]
-  const question = path[index - 1]
-  if (question?.role !== 'user' || previous?.role !== 'assistant' || !canEditReply(previous)) {
+  if (previous?.role !== 'assistant' || !canEditReply(previous)) {
     return false
+  }
+  const blocks: ReplyBlock[] = []
+  if (reasoning.length) {
+    blocks.push({ type: 'thinking', thinking: reasoning })
+  }
+  if (content.length) {
+    blocks.push({ type: 'text', text: content })
   }
   const reply: AssistantMessage = {
     id: createId(),
     role: 'assistant',
     createdAt: Date.now(),
     model: null,
-    thinking: false,
+    thinking: reasoning.length > 0,
     search: false,
     latestReminder: previous.latestReminder,
     editedByUser: true,
-    prefix: false,
+    prefix: true,
     status: 'done',
     stopReason: 'end_turn',
-    blocks: [{ type: 'text', text: content }],
+    blocks,
   }
+  autoArmedReplies.add(reply.id)
   updateSession(sessionId, (current) => ({
-    ...appendBranch(current, question.id, [reply]),
+    ...appendBranch(current, path[index - 1]?.id ?? null, [reply]),
+    updatedAt: Date.now(),
+  }))
+  persist(sessionId)
+  return true
+}
+
+/** 删除选中的单条消息；不删除其他回答、分支或后续消息。 */
+export const deleteChatMessage = (sessionId: string, messageId: string): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
+    return false
+  }
+  const session = getSession(sessionId)
+  if (!session || !getVisibleMessages(session).some((item) => item.id === messageId)) {
+    return false
+  }
+  clearAutoArmedReply(messageId)
+  updateSession(sessionId, (current) => ({
+    ...deleteMessageNode(current, messageId),
     updatedAt: Date.now(),
   }))
   persist(sessionId)
@@ -858,42 +911,52 @@ export const selectMessageVersion = (sessionId: string, messageId: string) => {
   persist(sessionId)
 }
 
-/** 继续最后一条未完成的回答：保留原消息与开关，仅将新流的内容追加到原块之后。 */
-export const continueReply = (sessionId: string, messageId: string) => {
-  if (get().importingHistory || deletingSessions.has(sessionId)) {
-    return
+/** 按内容选择续写位置；历史回答从同一问题创建新分支，末条直接续写。 */
+export const continueReply = (sessionId: string, messageId: string): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
+    return false
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId)) {
-    return
+  if (!session) {
+    return false
   }
   const path = getVisibleMessages(session)
-  const question = path.at(-2)
-  const previous = path.at(-1)
-  if (
-    question?.role !== 'user' ||
-    previous?.role !== 'assistant' ||
-    previous.id !== messageId ||
-    !canContinueReply(previous)
-  ) {
-    return
+  const index = path.findIndex((item) => item.id === messageId)
+  const question = path[index - 1]
+  const previous = path[index]
+  if (question?.role !== 'user' || previous?.role !== 'assistant' || !canContinueReply(previous)) {
+    return false
   }
   const { thinking, search } = useSettings.getState()
+  const mode = getContinuationMode(previous, thinking)
+  const fresh = mode === 'fresh-thinking' || mode === 'fresh-answer'
+  const historical = index !== path.length - 1
   const reply: AssistantMessage = {
     ...previous,
-    // 未记录请求配置的回复，续写时使用默认模型和当前开关。
-    model: previous.model ?? MODEL,
-    thinking: previous.thinking ?? thinking,
-    search: previous.search ?? search,
+    ...(historical ? { id: createId(), createdAt: Date.now(), selectedChildId: undefined } : {}),
+    model: MODEL,
+    thinking: mode === 'thinking' || mode === 'fresh-thinking',
+    search: fresh ? search : previous.search ?? search,
+    prefix: true,
     status: 'pending',
     stopReason: undefined,
     stopDetails: undefined,
     error: undefined,
   }
-  updateReply(sessionId, reply)
-  updateSession(sessionId, (s) => ({ ...s, updatedAt: Date.now() }))
+  clearAutoArmedReply(messageId)
+  if (historical) {
+    updateSession(sessionId, (current) => ({
+      ...appendBranch(current, question.id, [reply]),
+      updatedAt: Date.now(),
+    }))
+  } else {
+    updateReply(sessionId, reply)
+    updateSession(sessionId, (current) => ({ ...current, updatedAt: Date.now() }))
+  }
   persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, -2), question, prefix: previous })
+  const prefix = fresh ? undefined : { ...previous, prefix: true }
+  void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question, prefix })
+  return true
 }
 
 /** 附件补传失败后重试：保留原回答位置，重新补传并请求 */
@@ -1055,7 +1118,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
 
   const pending = new Map<string, FileAttachment>()
-  for (const [user] of getContextRounds(request.history).toReversed()) {
+  for (const user of getContextUsers(request.history).toReversed()) {
     for (const file of user.files) {
       if (!file.serverId && !serverIds.has(file.id) && !pending.has(file.id)) {
         pending.set(file.id, file)
@@ -1097,7 +1160,7 @@ const collectServerFileIds = (request: Request): Set<string> => {
     }
   }
   add(request.question.files)
-  for (const [user] of getContextRounds(request.history)) {
+  for (const user of getContextUsers(request.history)) {
     add(user.files)
   }
   return ids
@@ -1240,6 +1303,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             const title = event.delta.title.trim()
             updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
             titleRequests.delete(controller)
+          }
+          if (prepared.prefix && !initial.thinking && event.type === 'content_block_delta' &&
+              event.delta.type === 'thinking_delta' && event.delta.thinking) {
+            throw new ApiError('protocol', '当前接口未遵循正文续写模式，已停止以保留原内容。')
           }
           reply = applyEvent(reply, event, Date.now(), blockIndexes)
           if (document.visibilityState === 'hidden') {

@@ -163,39 +163,33 @@ export const settleReply = (
 export const getReplyText = (reply: AssistantMessage) =>
   reply.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('')
 
-/** 可手动编辑已完成或停止的正常文本回复，拒答、模板和图片任务不参与。 */
+/** 思考与正文独立编辑；允许两者皆空。 */
+export const getReplyThinking = (reply: AssistantMessage) =>
+  reply.blocks.map((block) => (block.type === 'thinking' ? block.thinking : '')).join('')
+
 export const canEditReply = (reply: AssistantMessage): boolean =>
   (reply.status === 'done' || reply.status === 'stopped') &&
   reply.stopReason !== 'refusal' &&
   reply.stopReason !== 'tool_use' &&
-  !reply.blocks.some((block) => block.type === 'image' || (block.type === 'text' && block.isTemplate)) &&
-  getReplyText(reply).trim() !== ''
+  !reply.blocks.some((block) => block.type === 'image' || (block.type === 'text' && block.isTemplate))
 
-/**
- * 只有正常达到输出上限或被停止的回复可续写，报错回复不能续写。
- * 末条限制由调用方判断，拒绝和客户端工具调用不能续写。
- * 本轮含服务端工具调用或结果（含 READ_LINK 和孤立结果块）的回复不能续写。
- * 服务端模板提示不能作为续写前缀。
- */
-export const canContinueReply = (reply: AssistantMessage): boolean => {
-  if (
-    !reply.prefix ||
-    reply.stopReason === 'refusal' ||
-    reply.stopReason === 'tool_use' ||
-    reply.blocks.some(
-      (block) =>
-        block.type === 'server_tool_use' ||
-        block.type === 'web_search_tool_result' ||
-        block.type === 'web_fetch_tool_result' ||
-        (block.type === 'text' && block.isTemplate)
-    )
-  ) {
-    return false
-  }
-  return (
-    reply.status === 'stopped' || (reply.status === 'done' && reply.stopReason === 'max_tokens')
+export const canContinueReply = (reply: AssistantMessage): boolean =>
+  canEditReply(reply) &&
+  !reply.blocks.some((block) =>
+    block.type === 'server_tool_use' ||
+    block.type === 'web_search_tool_result' ||
+    block.type === 'web_fetch_tool_result'
   )
-}
+
+export type ContinuationMode = 'fresh-thinking' | 'fresh-answer' | 'thinking' | 'answer'
+
+/** 正文优先；仅有思考则强制继续思考；两者为空才读取当前开关。 */
+export const getContinuationMode = (reply: AssistantMessage, thinking: boolean): ContinuationMode =>
+  getReplyText(reply).length > 0
+    ? 'answer'
+    : getReplyThinking(reply).length > 0
+      ? 'thinking'
+      : thinking ? 'fresh-thinking' : 'fresh-answer'
 
 /**
  * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
@@ -293,17 +287,45 @@ const toAssistantParam = (
   }
 }
 
-/** 历史中会进入请求上下文的轮次：提问后紧跟可用回答的才保留 */
-export const getContextRounds = (history: Message[]): [UserMessage, AssistantMessage][] => {
+/** 单条删除后可能出现相邻同角色消息。合并其请求上下文，不修改本地树。 */
+const mergeUsers = (a: UserMessage, b: UserMessage): UserMessage => ({
+  ...a,
+  content: [a.content, b.content].filter(Boolean).join('\n\n'),
+  files: [...new Map([...a.files, ...b.files].map((file) => [file.id, file])).values()],
+})
+
+const getContextParts = (history: Message[]) => {
   const rounds: [UserMessage, AssistantMessage][] = []
-  for (let i = 0; i + 1 < history.length; i++) {
-    const [user, reply] = [history[i], history[i + 1]]
-    if (user.role === 'user' && isUsableReply(reply)) {
-      rounds.push([user, reply])
-      i++
+  let pending: UserMessage | undefined
+  let previousUsable = false
+  for (const item of history) {
+    if (item.role === 'user') {
+      pending = pending ? mergeUsers(pending, item) : item
+      previousUsable = false
+    } else if (isUsableReply(item)) {
+      if (pending) {
+        rounds.push([pending, item])
+        pending = undefined
+        previousUsable = true
+      } else if (previousUsable && rounds.length) {
+        const last = rounds[rounds.length - 1]
+        last[1] = { ...last[1], blocks: [...last[1].blocks, { type: 'text', text: '\n\n' }, ...item.blocks] }
+      }
+    } else {
+      // 保持原有规则：拒答、错误、无正文的轮次不回传。
+      pending = undefined
+      previousUsable = false
     }
   }
-  return rounds
+  return { rounds, pending }
+}
+
+export const getContextRounds = (history: Message[]): [UserMessage, AssistantMessage][] =>
+  getContextParts(history).rounds
+
+export const getContextUsers = (history: Message[]): UserMessage[] => {
+  const { rounds, pending } = getContextParts(history)
+  return [...rounds.map(([user]) => user), ...(pending ? [pending] : [])]
 }
 
 /**
@@ -327,7 +349,8 @@ export const toRequestMessages = (
       previousReminder = reminder
     }
   }
-  for (const [user, reply] of getContextRounds(history)) {
+  const { rounds, pending } = getContextParts(history)
+  for (const [user, reply] of rounds) {
     // 历史提问没有文字、附件也都没有 serverId 时，提问为空，连同回答一起省略。
     if (!user.content && toFileBlocks(user.files).length === 0) {
       continue
@@ -336,7 +359,7 @@ export const toRequestMessages = (
     messages.push(toUserParam(user), toAssistantParam(reply))
   }
   appendReminder(latestReminder)
-  messages.push(toUserParam(question, generatedImages))
+  messages.push(toUserParam(pending ? mergeUsers(pending, question) : question, generatedImages))
   if (prefix?.prefix) {
     const assistant = toAssistantParam(prefix, true, thinking)
     // 没有非空白正文或有效思考时直接重发原问题，避免服务端拒绝空 Prefill。

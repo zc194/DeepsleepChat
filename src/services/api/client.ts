@@ -10,6 +10,7 @@ import type {
   FilePurpose,
   MessageParam,
   MessageStreamEvent,
+  StopReason,
 } from './types.js'
 
 /** 主模型的自定义参数：协议里的字段名不同，这里统一映射 */
@@ -166,6 +167,29 @@ export async function* streamMessage(
   signal: AbortSignal
 ): AsyncGenerator<MessageStreamEvent> {
   const endpoint = resolveEndpoint()
+  const tail = body.messages.at(-1)
+  if (tail?.role === 'assistant') {
+    const official = /^https:\/\/api\.deepseek\.com\/(?:anthropic\/v1\/messages|(?:v1\/|beta\/)?chat\/completions)$/.test(endpoint.chatUrl)
+    const unsignedThinking = tail.content.some((block) => block.type === 'thinking' && !block.signature)
+    // 手工编辑的思考没有服务端签名，使用官方 Chat Completions Beta 的 reasoning_content。
+    if (official && (unsignedThinking || endpoint.protocol === 'openai')) {
+      const plain = body.tools.length === 0 && body.messages.every((message) =>
+        typeof message.content === 'string' || message.content.every((block) =>
+          block.type === 'text' || block.type === 'thinking'
+        )
+      )
+      if (!plain) {
+        throw new ApiError('protocol', '当前思考前缀含联网工具或附件上下文，无法安全转换为 Beta 续写请求。')
+      }
+      yield* streamOpenAiCompatible(apiKey, body, signal, {
+        ...endpoint, chatUrl: 'https://api.deepseek.com/beta/chat/completions',
+      }, true)
+      return
+    }
+    if (unsignedThinking || endpoint.protocol === 'openai') {
+      throw new ApiError('protocol', '当前接口尚未适配该前缀续写模式，请使用支持原生续写的 DeepSeek 官方接口。')
+    }
+  }
   if (endpoint.protocol === 'openai') {
     yield* streamOpenAiCompatible(apiKey, body, signal, endpoint)
     return
@@ -229,7 +253,7 @@ async function* streamAnthropicCompatible(
 
 // ---------------------------------------------------------------- OpenAI 兼容
 
-type OpenAiMessage = { role: 'system' | 'user' | 'assistant'; content: string }
+type OpenAiMessage = { role: 'system' | 'user' | 'assistant'; content: string; prefix?: boolean; reasoning_content?: string }
 
 type OpenAiStreamChunk = {
   choices?: {
@@ -274,12 +298,30 @@ const toOpenAiMessages = (body: CreateMessageRequest): OpenAiMessage[] => {
   return messages
 }
 
+const toDeepSeekPrefixMessages = (body: CreateMessageRequest): OpenAiMessage[] => {
+  const last = body.messages.at(-1)
+  if (last?.role !== 'assistant') {
+    return toOpenAiMessages(body)
+  }
+  const messages = toOpenAiMessages({ ...body, messages: body.messages.slice(0, -1) })
+  const content = last.content.map((block) => block.type === 'text' ? block.text : '').join('')
+  const reasoning = last.content.map((block) => block.type === 'thinking' ? block.thinking : '').join('')
+  messages.push({
+    role: 'assistant',
+    content,
+    prefix: true,
+    ...(reasoning ? { reasoning_content: reasoning } : {}),
+  })
+  return messages
+}
+
 /** 把 OpenAI 的增量流翻译成项目内部使用的事件序列 */
 async function* streamOpenAiCompatible(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  endpoint: ResolvedEndpoint
+  endpoint: ResolvedEndpoint,
+  deepseekPrefix = false
 ): AsyncGenerator<MessageStreamEvent> {
   const response = await request(endpoint.chatUrl, {
     method: 'POST',
@@ -290,7 +332,8 @@ async function* streamOpenAiCompatible(
     },
     body: JSON.stringify({
       model: endpoint.model,
-      messages: toOpenAiMessages(body),
+      messages: deepseekPrefix ? toDeepSeekPrefixMessages(body) : toOpenAiMessages(body),
+      ...(deepseekPrefix ? { thinking: body.thinking, safety_check: body.safety_check } : {}),
       stream: true,
       ...chatParamBody(useSettings.getState().chatParams),
     }),
@@ -323,8 +366,11 @@ async function* streamOpenAiCompatible(
     return index
   }
 
+  let stopReason: StopReason | undefined
+  let completed = false
   for await (const { data } of readServerSentEvents(response.body, signal)) {
     if (data === '[DONE]') {
+      completed = true
       break
     }
     let payload: OpenAiStreamChunk
@@ -336,6 +382,11 @@ async function* streamOpenAiCompatible(
     if (payload.error?.message) {
       throw new ApiError('stream', payload.error.message)
     }
+    const reason = payload.choices?.[0]?.finish_reason
+    if (reason === 'content_filter') stopReason = 'refusal'
+    else if (reason === 'length') stopReason = 'max_tokens'
+    else if (reason === 'stop') stopReason = 'end_turn'
+    else if (reason === 'tool_calls') stopReason = 'tool_use'
     const delta = payload.choices?.[0]?.delta
     if (!delta) {
       continue
@@ -376,6 +427,12 @@ async function* streamOpenAiCompatible(
 
   for (const index of openBlocks.values()) {
     yield { type: 'content_block_stop', index } as MessageStreamEvent
+  }
+  if (stopReason) {
+    yield { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null } }
+  }
+  if (deepseekPrefix && !completed && !stopReason) {
+    throw new ApiError('interrupted', '')
   }
   yield { type: 'message_stop' } as MessageStreamEvent
 }
