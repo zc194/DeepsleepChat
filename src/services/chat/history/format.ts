@@ -54,6 +54,8 @@ export type ChatMessage = {
   /** null 表示该会话的第一条 */
   parent_id: number | null
   role: ChatRole
+  /** Amber 扩展字段；官方归档不含此字段。 */
+  amber_edited?: boolean
   status: ChatMessageStatus
   thinking_enabled: boolean
   search_enabled: boolean

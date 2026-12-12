@@ -203,6 +203,7 @@ const message: Read<ChatMessage> = (value) => {
     id: count(item.id),
     parent_id: nullable(count)(item.parent_id),
     role: oneOf('USER', 'ASSISTANT')(item.role),
+    ...(item.amber_edited === true ? { amber_edited: true } : {}),
     status: oneOf(
       'WIP',
       'FINISHED',

@@ -137,3 +137,40 @@
     --search-row-site-logo-color: var(--dsw-alias-interactive-bg-hover);
   }
 }
+
+.editedLabel, .editHint {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.editedLabel {
+  margin-bottom: 6px;
+}
+
+.editHint {
+  margin: 0 0 8px;
+}
+
+.editTextarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: min(220px, 35dvh);
+  max-height: 45dvh;
+  resize: vertical;
+  padding: 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow: auto;
+}
+
+@media (pointer: coarse) {
+  .actions {
+    opacity: 1;
+  }
+}

@@ -1,10 +1,10 @@
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
-import { memo } from 'react'
-import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
+import { memo, useState } from 'react'
+import { IconEditOutline16, IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
-import { canContinueReply } from '../../services/chat/reply.js'
-import { continueReply, regenerateReply } from '../../services/chat/store.js'
+import { canContinueReply, canEditReply } from '../../services/chat/reply.js'
+import { continueReply, editAssistantReply, regenerateReply } from '../../services/chat/store.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type {
   AssistantMessage as AssistantMessageType,
@@ -13,6 +13,7 @@ import type {
 import { openSettings } from '../settings/settingsDialogState.js'
 import { IconButton } from '../base/IconButton.js'
 import { Button } from '../base/Button.js'
+import { Modal } from '../base/Modal.js'
 import { Markdown } from '../markdown/Markdown.js'
 import { SiteThumbnails } from '../search/SiteLogo.js'
 import { toggleSearchPanel, useSearchPanel } from '../search/searchPanelState.js'
@@ -48,6 +49,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   onSelectVersion: SelectMessageVersion
 }) {
   const t = useTranslate()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
   const view = useReplyView(message, streaming)
   const panelEntry = useSearchPanel((state) => state.entry)
   const notice = streaming ? null : describeReply(message)
@@ -64,6 +67,41 @@ export const AssistantMessage = memo(function AssistantMessage({
   const imageBlocks = message.blocks.filter((block): block is ImagePart => block.type === 'image')
   return (
     <div className={styles.message}>
+      {message.editedByUser ? <div className={styles.editedLabel}>{t('assistantEditedLabel')}</div> : null}
+      {editing ? (
+        <Modal
+          title={t('editAssistantReply')}
+          onClose={() => setEditing(false)}
+          footer={
+            <>
+              <Button size="s" variant="outlined" onClick={() => setEditing(false)}>
+                {t('cancel')}
+              </Button>
+              <Button
+                size="s"
+                disabled={busy || !draft.trim()}
+                onClick={() => {
+                  if (editAssistantReply(sessionId, message.id, draft)) {
+                    stopReadAloud()
+                    setEditing(false)
+                  }
+                }}
+              >
+                {t('saveAssistantEdit')}
+              </Button>
+            </>
+          }
+        >
+          <p className={styles.editHint}>{t('assistantEditHint')}</p>
+          <textarea
+            className={styles.editTextarea}
+            aria-label={t('editAssistantReply')}
+            value={draft}
+            disabled={busy}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </Modal>
+      ) : null}
       {refused ? null : (
         <ReplyArea
           message={message}
@@ -152,6 +190,18 @@ export const AssistantMessage = memo(function AssistantMessage({
           <BranchSwitcher versions={versions} disabled={busy} onSelect={onSelectVersion} />
           <div className={clsx(styles.actions, isLast && styles.alwaysShow)}>
             {copyText ? <CopyButton text={copyText} /> : null}
+            {answer && canEditReply(message) ? (
+              <IconButton
+                icon={<IconEditOutline16 />}
+                tooltip={t('editAssistantReply')}
+                tooltipPlacement="bottom"
+                disabled={busy}
+                onClick={() => {
+                  setDraft(answer.text)
+                  setEditing(true)
+                }}
+              />
+            ) : null}
             {responseText && !refused ? (
               <ReadAloudButton messageId={message.id} text={responseText} />
             ) : null}

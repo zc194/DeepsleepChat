@@ -21,6 +21,7 @@ import { createLatestReminder } from './latestReminder.js'
 import {
   applyEvent,
   canContinueReply,
+  canEditReply,
   getContextRounds,
   getReplyText,
   settleReply,
@@ -805,6 +806,44 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
   }))
   persist(sessionId)
   void streamReply(sessionId, reply, { history: path.slice(0, index), question })
+  return true
+}
+
+/** 本地手动编辑为同父的新版本；旧回答、工具结果和后续分支均保留。 */
+export const editAssistantReply = (sessionId: string, messageId: string, content: string): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
+    return false
+  }
+  const session = getSession(sessionId)
+  if (!session || !content.trim()) {
+    return false
+  }
+  const path = getVisibleMessages(session)
+  const index = path.findIndex((item) => item.id === messageId)
+  const previous = path[index]
+  const question = path[index - 1]
+  if (question?.role !== 'user' || previous?.role !== 'assistant' || !canEditReply(previous)) {
+    return false
+  }
+  const reply: AssistantMessage = {
+    id: createId(),
+    role: 'assistant',
+    createdAt: Date.now(),
+    model: null,
+    thinking: false,
+    search: false,
+    latestReminder: previous.latestReminder,
+    editedByUser: true,
+    prefix: false,
+    status: 'done',
+    stopReason: 'end_turn',
+    blocks: [{ type: 'text', text: content }],
+  }
+  updateSession(sessionId, (current) => ({
+    ...appendBranch(current, question.id, [reply]),
+    updatedAt: Date.now(),
+  }))
+  persist(sessionId)
   return true
 }
 

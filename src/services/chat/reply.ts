@@ -163,6 +163,14 @@ export const settleReply = (
 export const getReplyText = (reply: AssistantMessage) =>
   reply.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('')
 
+/** 可手动编辑已完成或停止的正常文本回复，拒答、模板和图片任务不参与。 */
+export const canEditReply = (reply: AssistantMessage): boolean =>
+  (reply.status === 'done' || reply.status === 'stopped') &&
+  reply.stopReason !== 'refusal' &&
+  reply.stopReason !== 'tool_use' &&
+  !reply.blocks.some((block) => block.type === 'image' || (block.type === 'text' && block.isTemplate)) &&
+  getReplyText(reply).trim() !== ''
+
 /**
  * 只有正常达到输出上限或被停止的回复可续写，报错回复不能续写。
  * 末条限制由调用方判断，拒绝和客户端工具调用不能续写。

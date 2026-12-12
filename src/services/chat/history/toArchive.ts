@@ -246,6 +246,7 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
     return {
       ...tree,
       role: message.role === 'user' ? 'USER' : 'ASSISTANT',
+      ...(message.role === 'assistant' && message.editedByUser ? { amber_edited: true } : {}),
       status: message.role === 'user' ? 'FINISHED' : replyStatus(message),
       thinking_enabled: reply?.thinking ?? false,
       search_enabled: reply?.search ?? false,

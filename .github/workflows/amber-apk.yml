@@ -50,7 +50,7 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging build-output/app-debug.apk > build-output/apk-badging.txt
           sed -n '1,12p' build-output/apk-badging.txt
           grep -F "package: name='com.deepseekchat.amber'" build-output/apk-badging.txt
-          mv build-output/app-debug.apk build-output/DeepSleepChat-Amber-1.5.1-amber.1.apk
+          mv build-output/app-debug.apk build-output/DeepSleep-1.5.1-amber.2.apk
           sha256sum build-output/*.apk > build-output/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
