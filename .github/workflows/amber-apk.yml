@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -23,6 +23,13 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
       - name: Prepare Android SDK
         run: |
           java -version
@@ -36,7 +43,9 @@ jobs:
         run: |
           test -s build-output/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs build-output/app-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging build-output/app-debug.apk | head -n 12
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging build-output/app-debug.apk > build-output/apk-badging.txt
+          sed -n '1,12p' build-output/apk-badging.txt
+          grep -F "package: name='com.deepseekchat.amber'" build-output/apk-badging.txt
           mv build-output/app-debug.apk build-output/DeepSleepChat-Amber-1.5.1-amber.1.apk
           sha256sum build-output/*.apk > build-output/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
