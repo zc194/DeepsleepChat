@@ -383,10 +383,15 @@ async function* streamOpenAiCompatible(
       throw new ApiError('stream', payload.error.message)
     }
     const reason = payload.choices?.[0]?.finish_reason
-    if (reason === 'content_filter') stopReason = 'refusal'
-    else if (reason === 'length') stopReason = 'max_tokens'
-    else if (reason === 'stop') stopReason = 'end_turn'
-    else if (reason === 'tool_calls') stopReason = 'tool_use'
+    if (reason === 'content_filter') {
+      stopReason = 'refusal'
+    } else if (reason === 'length') {
+      stopReason = 'max_tokens'
+    } else if (reason === 'stop') {
+      stopReason = 'end_turn'
+    } else if (reason === 'tool_calls') {
+      stopReason = 'tool_use'
+    }
     const delta = payload.choices?.[0]?.delta
     if (!delta) {
       continue
