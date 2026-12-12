@@ -185,9 +185,9 @@ export type ContinuationMode = 'fresh-thinking' | 'fresh-answer' | 'thinking' | 
 
 /** 正文优先；仅有思考则强制继续思考；两者为空才读取当前开关。 */
 export const getContinuationMode = (reply: AssistantMessage, thinking: boolean): ContinuationMode =>
-  getReplyText(reply).length > 0
+  getReplyText(reply).trim().length > 0
     ? 'answer'
-    : getReplyThinking(reply).length > 0
+    : getReplyThinking(reply).trim().length > 0
       ? 'thinking'
       : thinking ? 'fresh-thinking' : 'fresh-answer'
 

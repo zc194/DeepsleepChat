@@ -256,13 +256,14 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
         message.role === 'user' ? userFragments(message, exportImage) : assistantFragments(message),
     }
   })
+  const rolesById = new Map(ordered.map((item) => [item.id, item.role]))
   const current = getVisibleMessages(session).at(-1)
   return {
     id: session.id,
     title: session.title || null,
     pinned: false,
     // 格式要求非空；空会话没有消息可指向，写 0。
-    ...(ordered.some((item) => item.parentId ? ordered.find((parent) => parent.id === item.parentId)?.role === item.role : item.role === 'assistant') ? { amber_relaxed_tree: true } : {}),
+    ...(ordered.some((item) => item.parentId ? rolesById.get(item.parentId) === item.role : item.role === 'assistant') ? { amber_relaxed_tree: true } : {}),
     current_message_id: current ? id(current) : 0,
     inserted_at: iso(session.createdAt),
     updated_at: iso(session.updatedAt),
