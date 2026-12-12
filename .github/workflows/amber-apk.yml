@@ -1,0 +1,48 @@
+name: Build Amber APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: 12.6.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Prepare Android SDK
+        run: |
+          java -version
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          chmod +x android/gradlew
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm type
+      - run: pnpm lint
+      - run: pnpm build:apk --debug
+      - name: Verify signed APK
+        run: |
+          test -s build-output/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs build-output/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging build-output/app-debug.apk | head -n 12
+          mv build-output/app-debug.apk build-output/DeepSleepChat-Amber-1.5.1-amber.1.apk
+          sha256sum build-output/*.apk > build-output/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeepSleepChat-Amber-APK
+          path: |
+            build-output/*.apk
+            build-output/SHA256SUMS.txt
+          if-no-files-found: error
