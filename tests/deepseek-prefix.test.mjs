@@ -11,7 +11,7 @@ registerHooks({
     if (context.parentURL?.startsWith(src) && name.startsWith('.') && name.endsWith('.js')) {
       const url = new URL(name.slice(0, -3) + '.ts', context.parentURL).href
       if (url === src + 'services/chat/db.ts') {
-        const db = 'export const saveSession = async () => {}; export const loadFile = async () => null'
+        const db = 'export const saveSession = async () => {}; export const loadFile = async () => null; export const loadSession = async () => globalThis.storedSession'
         return { url: 'data:text/javascript,' + encodeURIComponent(db), shortCircuit: true }
       }
       return { url, shortCircuit: true }
@@ -28,13 +28,16 @@ Object.defineProperty(globalThis, 'localStorage', {
   value: { getItem: key => storage.get(key) ?? null, setItem: (key, val) => storage.set(key, val) },
 })
 const settings = await import('../src/services/settings.ts')
-const { useSettings, setThinkingPrefix, setThinkingPrefixEnabled } = settings
-const { useChatStore, continueReply, editAssistantReply, regenerateReply, retryUpload, sendMessage } =
+const { useSettings, setCustomInstructions, setMemoryEnabled, setThinkingPrefix, setThinkingPrefixEnabled } = settings
+const { useChatStore, continueReply, editAssistantReply, editMessage, regenerateReply, retryUpload, selectSession, sendMessage } =
   await import('../src/services/chat/store.ts')
 const { setDraftText } = await import('../src/services/chat/drafts.ts')
 const { getVisibleMessages, appendBranch } = await import('../src/services/chat/branches.ts')
 const { getReplyText, getReplyThinking, canContinueReply } = await import('../src/services/chat/reply.ts')
 const { buildReplyView } = await import('../src/services/chat/view.ts')
+const { describeReply } = await import('../src/services/chat/describe.ts')
+const { toLocalSession } = await import('../src/services/chat/history/toLocal.ts')
+const { toSessionFile } = await import('../src/services/chat/history/toArchive.ts')
 const beta = 'https://api.deepseek.com/beta/chat/completions'
 const normal = 'https://api.deepseek.com/anthropic/v1/messages'
 const defaults = useSettings.getState()
@@ -80,12 +83,12 @@ const requests = []
 let respond
 beforeEach(() => {
   initial()
-  useSettings.setState({ ...defaults, apiKey: 'test-only', memoryEnabled: false, locale: 'zh-CN' })
+  useSettings.setState({ ...defaults, apiKey: 'test-only', locale: 'zh-CN' })
   requests.length = 0
   respond = answerStream
   globalThis.fetch = async (url, init) => {
     requests.push({ url, headers: init.headers, body: JSON.parse(init.body) })
-    return respond()
+    return respond(init)
   }
 })
 
@@ -116,7 +119,7 @@ for (const thinking of [false, true]) {
     assert.equal(headers.Authorization, 'Bearer test-only')
     assert.equal(body.thinking.type, 'disabled')
     assert.equal(body.model, 'deepseek-flash')
-    assert.deepEqual(body.messages.slice(1), [
+    assert.deepEqual(body.messages, [
       { role: 'latest_reminder', content: 'snap' },
       { role: 'user', content: '提问 u' },
       { role: 'assistant', content: '代码\n  ', prefix: true },
@@ -238,7 +241,12 @@ test('retrying an upload restores the same answer or thought prefix', async () =
 test('a failed or interrupted request keeps previous text usable for another continuation', async () => {
   for (const failure of [
     () => stream(delta({ reasoning_content: 'unexpected' }), '[DONE]'),
-    () => stream(delta({}, 'stop'), '[DONE]'),
+    () => stream(),
+    () => stream('broken', '[DONE]'),
+    () => stream(delta({}, 'length'), '[DONE]'),
+    () => stream(delta({}, 'insufficient_system_resource'), '[DONE]'),
+    () => new Response('invalid key', { status: 401 }),
+    () => { throw new TypeError('offline') },
     () => stream(delta({}, 'aborted'), '[DONE]'),
     () => stream({ error: { message: 'busy' }, choices: [] }),
     () => new Response('rejected', { status: 400 }),
@@ -332,4 +340,198 @@ test('a web source without a snippet still renders with its title and URL', asyn
   assert.equal(view.searchResults[0].title, source.title)
   assert.equal(view.searchResults[0].url, source.url)
   assert.equal(result.blocks.find(b => b.type === 'web_search_tool_result').content[0].snippet, '')
+})
+
+const rawPrompt = '   我是兔子🐇\n\t「你是谁？」\n\n  "原样"\\  \n'
+const memory = { id: 'id-private', createdAt: 1, text: '只在开关开启时可见的旧记忆' }
+const normalStream = () => stream(
+  { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '已有回答' } },
+  { type: 'content_block_stop', index: 0 },
+  { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null } },
+  { type: 'message_stop' },
+)
+const send = async (text) => {
+  setDraftText('s', text)
+  assert.ok(sendMessage('s'))
+  const result = await finish()
+  assert.equal(result.status, 'done')
+  return result
+}
+
+test('real saved system text is exact on normal requests, edits, regeneration and continuation', async () => {
+  assert.equal(defaults.memoryEnabled, false)
+  useSettings.setState({ memories: [memory] })
+  setCustomInstructions(rawPrompt)
+  assert.equal(storage.get('chat-demo:custom-instructions'), rawPrompt)
+  respond = normalStream
+  await send('这是足够触发画像提取的一条新消息')
+  assert.equal(requests.length, 1)
+  assert.ok(editMessage('s', getVisibleMessages(current())[0].id, '编辑后重新发送的问题'))
+  await finish()
+  regenerateReply('s', last().id)
+  await finish()
+  respond = answerStream
+  assert.ok(continueReply('s', last().id))
+  await finish()
+  assert.deepEqual(requests.map(r => r.url), [normal, normal, normal, beta])
+  for (const { url, body } of requests) {
+    assert.doesNotMatch(JSON.stringify(body), /长期记忆|用户画像|旧记忆|以下是用户|该助手为/)
+    if (url === normal) {
+      assert.equal(body.system, rawPrompt)
+      assert.deepEqual(body.messages.map(m => m.role), ['latest_reminder', 'user'])
+    } else {
+      assert.deepEqual(body.messages.map(m => m.role), ['system', 'latest_reminder', 'user', 'assistant'])
+      assert.equal(body.messages[0].content, rawPrompt)
+    }
+  }
+  assert.deepEqual(useSettings.getState().memories, [memory])
+})
+
+test('empty system is absent, whitespace alone is preserved, on all three request formats', async () => {
+  for (const system of ['', ' \t\n  ', rawPrompt]) {
+    setCustomInstructions(system)
+    for (const mode of ['messages', 'beta', 'openai']) {
+      initial()
+      useSettings.setState({
+        thinkingPrefixEnabled: mode === 'beta', thinking: true,
+        apiBaseUrl: mode === 'openai' ? 'https://example.org/v1' : '',
+        apiProtocol: mode === 'openai' ? 'openai' : '',
+      })
+      respond = mode === 'messages' ? normalStream : thoughtStream
+      await send('你好')
+      const { url, body } = requests.at(-1)
+      assert.equal(url, mode === 'messages' ? normal : mode === 'beta' ? beta : 'https://example.org/v1/chat/completions')
+      assert.equal(Object.hasOwn(body, 'system'), mode === 'messages' && system !== '')
+      assert.equal(body.system, mode === 'messages' && system ? system : undefined)
+      assert.deepEqual(body.messages.filter(m => m.role === 'system'),
+        mode !== 'messages' && system ? [{ role: 'system', content: system }] : [])
+    }
+  }
+})
+
+test('opted-in memory is separate, never persisted to history, and disappears immediately on switch-off', async () => {
+  setCustomInstructions(rawPrompt)
+  setMemoryEnabled(true)
+  respond = normalStream
+  await send('你好')
+  assert.deepEqual(requests[0].body.messages.map(m => m.role), ['latest_reminder', 'user'])
+  settings.setMemories([memory])
+  await send('再见')
+  const enabled = requests[1].body
+  assert.equal(enabled.system, rawPrompt)
+  assert.deepEqual(enabled.messages[0], { role: 'user', content: JSON.stringify({ 长期记忆: [memory.text] }) })
+  assert.equal(enabled.messages.at(-1).content, '再见')
+  assert.doesNotMatch(JSON.stringify(current()), /旧记忆/)
+  setCustomInstructions('')
+  respond = answerStream
+  assert.ok(continueReply('s', last().id))
+  await finish()
+  assert.deepEqual(requests[2].body.messages[0], enabled.messages[0])
+  assert.ok(!requests[2].body.messages.some(m => m.role === 'system'))
+  setMemoryEnabled(false)
+  useSettings.setState({ thinking: true, thinkingPrefixEnabled: true })
+  respond = thoughtStream
+  await send('关掉记忆之后再追问一次')
+  assert.equal(requests.length, 4)
+  assert.doesNotMatch(JSON.stringify(requests[3].body), /长期记忆|用户画像|旧记忆|id-private/)
+  assert.deepEqual(useSettings.getState().memories, [memory])
+  assert.equal(storage.get('chat-demo:memory-enabled'), 'false')
+})
+
+test('four normal empty continuations keep the original answer and the next turn still sees it', async () => {
+  const before = { ...ai('思考', '原文\n  '), prefix: false, thinking: true,
+    stopReason: 'end_turn', usage: { input_tokens: 10, output_tokens: 6 } }
+  initial([{ ...user('u'), content: '这个问题长度足够触发学习' }, before])
+  setMemoryEnabled(true)
+  const original = last()
+  for (const empty of [
+    () => stream(delta({}, 'stop'), '[DONE]'),
+    () => stream(delta({ content: '', reasoning_content: null }, 'stop')),
+    () => stream(delta({ content: null }), '[DONE]'),
+    () => stream('[DONE]'),
+  ]) {
+    respond = empty
+    assert.ok(continueReply('s', 'a'))
+    const result = await finish()
+    assert.deepEqual(result, original)
+    assert.equal(describeReply(result), null)
+    assert.ok(canContinueReply(result))
+    assert.equal(current().messages.length, 2)
+  }
+  assert.equal(requests.length, 4)
+  setMemoryEnabled(false)
+  respond = normalStream
+  await send('下一轮')
+  assert.deepEqual(requests[4].body.messages.find(m => m.role === 'assistant').content,
+    [{ type: 'text', text: '原文\n  ' }])
+})
+
+test('empty reasoning continuation preserves the thought and a historical no-op restores the selected branch', async () => {
+  respond = () => stream(delta({}, 'stop'), '[DONE]')
+  initial([user('u'), { ...ai('思考中', ''), status: 'stopped' }])
+  const previous = last()
+  assert.ok(continueReply('s', 'a'))
+  assert.deepEqual(await finish(), previous)
+  initial([user('u'), ai('', '原回答'), user('v'), ai('', '后续回复', 'b')])
+  const original = current().messages
+  assert.ok(continueReply('s', 'a'))
+  assert.equal((await finish()).id, 'b')
+  assert.deepEqual(current().messages, original)
+})
+
+test('a new fixed-prefix request cannot silently succeed with no response, and refusals stay distinct', async () => {
+  useSettings.setState({ thinking: true, thinkingPrefixEnabled: true })
+  respond = () => stream(delta({}, 'stop'), '[DONE]')
+  setDraftText('s', '新问题')
+  assert.ok(sendMessage('s'))
+  assert.equal((await finish()).status, 'error')
+  initial([user('u'), ai('思考', '原回答')])
+  respond = () => stream(delta({}, 'content_filter'), '[DONE]')
+  assert.ok(continueReply('s', 'a'))
+  assert.equal((await finish()).stopReason, 'refusal')
+})
+
+test('old local and imported empty notices are repaired without touching genuine errors or identical prose', async () => {
+  const notice = '模型没有返回新内容。可以编辑末尾再继续生成。'
+  const legacy = { ...ai('思考', '兔子'), status: 'error',
+    error: { kind: 'protocol', message: notice, localMessage: { key: 'prefixEmpty' } } }
+  const failed = { ...ai('', '正文', 'b'), status: 'error', error: { kind: 'network', message: 'offline' } }
+  initial([user('u'), legacy, user('v'), failed, user('w'), ai('', notice, 'c')])
+  const local = current()
+  const archive = toSessionFile(local, () => null)
+  for (const session of [local, toLocalSession(archive).session]) {
+    globalThis.storedSession = session
+    useChatStore.setState({ sessionCache: {}, activeId: null })
+    selectSession('s')
+    await setImmediate()
+    const path = getVisibleMessages(current())
+    assert.equal(describeReply(path[1]), null)
+    assert.equal(path[1].status, 'done')
+    assert.equal(getReplyText(path[1]), '兔子')
+    assert.ok(canContinueReply(path[1]))
+    assert.equal(path[3].status, 'error')
+    assert.ok(describeReply(path[3]))
+    assert.equal(getReplyText(path[5]), notice)
+  }
+  delete globalThis.storedSession
+})
+
+test('turning memory off cancels a pending extraction and rejects a late response even after re-enabling', async () => {
+  const { learnFromTurn } = await import('../src/services/memory.ts')
+  let signal
+  let release
+  respond = (init) => {
+    signal = init.signal
+    return new Promise(resolve => { release = resolve })
+  }
+  setMemoryEnabled(true)
+  const learning = learnFromTurn('我是一名物理学专业的学生', '你好')
+  assert.equal(requests.length, 1)
+  assert.equal(signal.aborted, false)
+  setMemoryEnabled(false)
+  assert.equal(signal.aborted, true)
+  setMemoryEnabled(true)
+  release(Response.json({ content: [{ type: 'text', text: '["用户学习物理"]' }] }))
+  await learning
+  assert.deepEqual(useSettings.getState().memories, [])
 })

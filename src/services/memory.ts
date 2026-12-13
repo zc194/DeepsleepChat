@@ -4,7 +4,7 @@ import { setMemories, useSettings, type MemoryItem } from './settings.js'
 
 /**
  * 长期记忆（用户画像）：
- * - 每次生成请求都会把记忆条目拼进系统提示词，实现跨会话的个性化
+ * - 仅在用户主动启用时发送单独的背景资料、学习新记忆
  * - 一轮对话结束后，用一次轻量的非流式请求抽取值得长期记住的信息
  * - 全部存在 localStorage，可手动增删
  */
@@ -131,8 +131,15 @@ export const learnFromTurn = async (question: string, answer: string): Promise<v
   lastLearnAt = now
 
   const english = locale === 'en-US'
+  const controller = new AbortController()
+  const unsubscribe = useSettings.subscribe((state) => {
+    if (!state.memoryEnabled) {
+      controller.abort()
+    }
+  })
   try {
     const raw = await completeText(apiKey, {
+      signal: controller.signal,
       system: english ? EXTRACT_SYSTEM_EN : EXTRACT_SYSTEM_ZH,
       prompt: buildPrompt(
         question,
@@ -142,6 +149,9 @@ export const learnFromTurn = async (question: string, answer: string): Promise<v
       ),
       maxTokens: 400,
     })
+    if (controller.signal.aborted || !useSettings.getState().memoryEnabled) {
+      return
+    }
     const texts = parseList(raw)
     if (texts.length > 0) {
       // 用最新快照合并，避免覆盖这期间用户手动增删的结果
@@ -149,5 +159,7 @@ export const learnFromTurn = async (question: string, answer: string): Promise<v
     }
   } catch {
     // 忽略：下次对话再试
+  } finally {
+    unsubscribe()
   }
 }

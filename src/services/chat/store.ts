@@ -7,7 +7,7 @@ import { cancelUpload, describeUploadError, uploadAttachment, useUploads } from 
 import { useSettings } from '../settings.js'
 import { generatedImageName, imageUrlToBlob } from '../image.js'
 import { learnFromTurn } from '../memory.js'
-import { buildSystemPrompt } from '../personalization.js'
+import { buildChatPrompt } from '../personalization.js'
 import { appendBranch, deleteMessageNode, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
 import {
@@ -25,6 +25,7 @@ import {
   getContextUsers,
   getContinuationMode,
   getReplyText,
+  recoverEmptyContinuation,
   settleReply,
   toRequestMessages,
 } from './reply.js'
@@ -278,23 +279,19 @@ const createReply = (): AssistantMessage => {
   }
 }
 
-/** 仍在生成中的回复（页面关闭或导出时未结束）按「已停止」处理 */
-const settleInterrupted = (session: Session): Session => {
-  if (
-    !session.messages.some(
-      (m) => m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
-    )
-  ) {
-    return session
-  }
-  return {
-    ...session,
-    messages: session.messages.map((m) =>
-      m.role === 'assistant' && (m.status === 'pending' || m.status === 'streaming')
-        ? settleReply(m, 'stopped', session.updatedAt)
-        : m
-    ),
-  }
+/** 加载本机会话或导入的旧记录时，恢复被中断的生成与旧版误报的空续写。 */
+const recoverStoredReplies = (session: Session): Session => {
+  const messages = session.messages.map((message) => {
+    if (message.role !== 'assistant') {
+      return message
+    }
+    return message.status === 'pending' || message.status === 'streaming'
+      ? settleReply(message, 'stopped', session.updatedAt)
+      : recoverEmptyContinuation(message)
+  })
+  return messages.some((message, index) => message !== session.messages[index])
+    ? { ...session, messages }
+    : session
 }
 
 export const initChat = (): Promise<void> => {
@@ -352,7 +349,7 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       if (!stored) {
         throw new Error(`Session ${id} is missing from local storage`)
       }
-      const settled = settleInterrupted(normalizeSession(stored))
+      const settled = recoverStoredReplies(normalizeSession(stored))
       // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
       const session = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
       touchSession(id)
@@ -957,7 +954,7 @@ export const continueReply = (sessionId: string, messageId: string): boolean => 
     updateSession(sessionId, (current) => ({ ...current, updatedAt: Date.now() }))
   }
   persist(sessionId)
-  const prefix = fresh ? undefined : { ...previous, prefix: true }
+  const prefix = fresh ? undefined : previous
   void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question, prefix })
   return true
 }
@@ -984,7 +981,7 @@ export const retryUpload = (sessionId: string, messageId: string) => {
   }
   // 上传在第一个增量前失败，原回答的内容就是待恢复的断点。
   const mode = getContinuationMode(previous, previous.thinking ?? false)
-  const prefix = mode === 'answer' || mode === 'thinking' ? { ...previous, prefix: true } : undefined
+  const prefix = mode === 'answer' || mode === 'thinking' ? previous : undefined
   const reply: AssistantMessage = {
     ...previous,
     thinking: mode === 'thinking' || mode === 'fresh-thinking',
@@ -997,6 +994,17 @@ export const retryUpload = (sessionId: string, messageId: string) => {
 }
 
 type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
+
+/** 正常空续写还原原回复。历史续写只撤销这次临时分支，保留原来的选择和后续消息。 */
+const restoreContinuation = (sessionId: string, replyId: string, previous: AssistantMessage) => {
+  if (replyId !== previous.id) {
+    updateSession(sessionId, (session) =>
+      selectVersion(deleteMessageNode(session, replyId), previous.id)
+    )
+    return
+  }
+  updateReply(sessionId, previous.status === 'error' ? settleReply(previous, 'done', Date.now()) : previous)
+}
 
 /** 把补传得到的 serverId 写回会话里所有引用同一附件的消息（编辑、重新生成会共用附件） */
 const saveServerIds = (sessionId: string, serverIds: Map<string, string>) => {
@@ -1250,7 +1258,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.add(controller)
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
-  const { thinkingPrefixEnabled, thinkingPrefix } = useSettings.getState()
+  const { thinkingPrefixEnabled, thinkingPrefix, memoryEnabled } = useSettings.getState()
+  let allowMemory = memoryEnabled
+  let emptyContinuation = false
   // 每次新请求只取一次设置快照，补传重试复用它。原位续写始终以原回答为准。
   const seed = !request.prefix && initial.thinking && thinkingPrefixEnabled ? thinkingPrefix : ''
   let reply = initial
@@ -1285,17 +1295,17 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const messages = toRequestMessages(
           prepared.history,
           prepared.question,
-          prepared.prefix,
+          prepared.prefix ? { ...prepared.prefix, prefix: true } : undefined,
           initial.thinking ?? false,
           latestReminder,
           generatedImages
         )
+        allowMemory = allowMemory && useSettings.getState().memoryEnabled
         const events = streamMessage(
           useSettings.getState().apiKey ?? '',
           {
             model: initial.model ?? MODEL,
-            system: buildSystemPrompt(),
-            messages,
+            ...buildChatPrompt(messages, allowMemory),
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
             safety_check: safetyCheck(initial.search ?? false),
             tools: serverTools(initial.search ?? false),
@@ -1333,6 +1343,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           } else {
             frame ||= requestAnimationFrame(flush)
           }
+        }
+        if (prepared.prefix && !receivedContent && (!reply.stopReason || reply.stopReason === 'end_turn')) {
+          emptyContinuation = true
+          break
         }
         reply = settleReply(reply, 'done', Date.now())
         break
@@ -1385,12 +1399,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   } finally {
     titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
-    // 正常完成的一轮用于更新用户画像（内部有开关与频率限制，失败不影响对话）
-    if (reply.status === 'done' && reply.stopReason !== 'refusal') {
-      void learnFromTurn(request.question.content, getReplyText(reply))
-    }
     cancelAnimationFrame(frame)
-    updateReply(sessionId, reply)
+    if (emptyContinuation && request.prefix) {
+      restoreContinuation(sessionId, initial.id, request.prefix)
+    } else {
+      updateReply(sessionId, reply)
+      if (allowMemory && reply.status === 'done' && reply.stopReason !== 'refusal') {
+        void learnFromTurn(request.question.content, getReplyText(reply))
+      }
+    }
     set((state) => ({
       streaming: Object.fromEntries(
         Object.entries(state.streaming).filter(([id]) => id !== sessionId)

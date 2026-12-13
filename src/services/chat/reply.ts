@@ -167,6 +167,29 @@ export const getReplyText = (reply: AssistantMessage) =>
 export const getReplyThinking = (reply: AssistantMessage) =>
   reply.blocks.map((block) => (block.type === 'thinking' ? block.thinking : '')).join('')
 
+/** amber.4 本机用错误键，导出的归档只保留本地化的模板。仅修复有原文的旧空续写。 */
+export const recoverEmptyContinuation = (reply: AssistantMessage): AssistantMessage => {
+  if (reply.status !== 'error' || reply.stopReason === 'refusal') {
+    return reply
+  }
+  const last = reply.blocks.at(-1)
+  const archived = !reply.error && last?.type === 'text' && last.isTemplate &&
+    (last.text === '模型没有返回新内容。可以编辑末尾再继续生成。' ||
+      last.text === 'The model returned no new text. Try editing the ending before continuing.')
+  const local = reply.error?.kind === 'protocol' && String(reply.error.localMessage?.key) === 'prefixEmpty'
+  if (!archived && !local) {
+    return reply
+  }
+  const blocks = archived ? reply.blocks.slice(0, -1) : reply.blocks
+  if (!blocks.some((block) =>
+    (block.type === 'text' && !block.isTemplate && block.text.trim()) ||
+    (block.type === 'thinking' && block.thinking.trim())
+  )) {
+    return reply
+  }
+  return { ...reply, blocks, status: 'done', error: undefined }
+}
+
 export const canEditReply = (reply: AssistantMessage): boolean =>
   (reply.status === 'done' || reply.status === 'stopped' ||
     (reply.status === 'error' && Boolean(getReplyText(reply).trim() || getReplyThinking(reply).trim()))) &&

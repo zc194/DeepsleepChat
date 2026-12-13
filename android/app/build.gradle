@@ -21,8 +21,8 @@ android {
         applicationId 'com.deepseekchat.amber'
         minSdk 26
         targetSdk 34
-        versionCode 16
-        versionName '1.5.1-amber.4'
+        versionCode 17
+        versionName '1.5.1-amber.5'
     }
 
     signingConfigs {

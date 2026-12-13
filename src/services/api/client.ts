@@ -382,7 +382,7 @@ async function* streamOpenAiCompatible(
       stopReason = 'end_turn'
     } else if (reason === 'tool_calls') {
       stopReason = 'tool_use'
-    } else if (prefix && (reason === 'aborted' || reason === 'insufficient_system_resource')) {
+    } else if (prefix && reason) {
       throw new ApiError('interrupted', { key: 'prefixInterrupted' })
     }
 
@@ -470,7 +470,15 @@ async function* streamOpenAiCompatible(
     throw new ApiError('interrupted', { key: 'prefixInterrupted' })
   }
   if (prefix && !received && stopReason !== 'refusal' && !startedTools.size) {
-    throw new ApiError('protocol', { key: 'prefixEmpty' })
+    // 固定思考开头属于新生成。只有续写已有内容且正常结束时才允许零增量。
+    if (prefix.seed) {
+      throw new ApiError('protocol', { key: 'emptyGeneration' })
+    }
+    if (stopReason && stopReason !== 'end_turn') {
+      throw new ApiError('interrupted', { key: 'prefixInterrupted' })
+    }
+    yield { type: 'message_stop' }
+    return
   }
   if (thinkingIndex !== undefined) {
     yield { type: 'content_block_stop', index: thinkingIndex }

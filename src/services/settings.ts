@@ -50,7 +50,7 @@ export type EndpointProfile = {
   chatParams: ChatParams
 }
 
-/** 一条关于用户的长期记忆，会随每次请求注入系统提示词 */
+/** 一条关于用户的长期记忆，启用时作为单独的背景资料发送 */
 export type MemoryItem = {
   id: string
   text: string
@@ -70,9 +70,9 @@ type Settings = {
   thinkingPrefix: string
   search: boolean
   siderCollapsed: boolean
-  /** 用户指令（自定义系统提示词），始终拼在系统提示词里 */
+  /** 用户指令原文即完整的聊天系统提示词 */
   customInstructions: string
-  /** 是否在对话结束后自动更新用户画像 */
+  /** 是否发送记忆并在对话结束后自动更新用户画像 */
   memoryEnabled: boolean
   /** 长期记忆 / 用户画像条目 */
   memories: MemoryItem[]
@@ -347,7 +347,7 @@ export const useSettings = create<Settings>(() => {
     search: read(KEYS.search) === 'true',
     siderCollapsed: read(KEYS.siderCollapsed) === 'true',
     customInstructions: read(KEYS.customInstructions) ?? '',
-    memoryEnabled: read(KEYS.memoryEnabled) !== 'false',
+    memoryEnabled: read(KEYS.memoryEnabled) === 'true',
     memories: readJson(KEYS.memories, [], normalizeMemories),
     ...flat,
     profiles,

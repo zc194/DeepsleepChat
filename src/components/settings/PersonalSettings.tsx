@@ -137,6 +137,9 @@ export const PersonalSettings = () => {
           </label>
         </div>
 
+        <div className={styles.description}>
+          {memoryEnabled ? t('memoryEnabledDesc') : t('memoryDesc')}
+        </div>
         <div className={styles.memoryList}>
           {memories.length === 0 ? (
             <div className={styles.memoryEmpty}>{t('memoryEmpty')}</div>
