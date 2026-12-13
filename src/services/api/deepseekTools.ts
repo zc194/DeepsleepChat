@@ -69,7 +69,7 @@ export const toolResult = (call: DeepSeekCall): ServerToolBlock => {
           type: 'web_search_result' as const,
           url: source.url,
           title: source.title,
-          snippet: source.snippet,
+          snippet: source.snippet ?? '',
           site_icon: source.site_icon,
           site_name: source.site_name,
           page_age: source.published_at,

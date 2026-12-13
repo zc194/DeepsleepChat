@@ -309,3 +309,27 @@ test('content_filter keeps the built-in refusal behavior', async () => {
   assert.deepEqual(result.blocks, [])
   assert.equal(canContinueReply(result), false)
 })
+
+test('a web source without a snippet still renders with its title and URL', async () => {
+  useSettings.setState({ thinking: true, thinkingPrefixEnabled: true, search: true })
+  const call = { id: 'q', type: 'deepseek_web_search', kind: 'search',
+    action: { type: 'search', queries: ['example'] } }
+  const source = { title: 'Example', url: 'https://example.org', snippet: null,
+    site_icon: null, site_name: null, published_at: null }
+  respond = () => stream(delta({ reasoning_content: '查找）' }),
+    { choices: [{ server_tool_event: { type: 'call_started', call }, delta: {} }] },
+    delta({ content: '结果' }),
+    delta({
+      server_tool_calls: [{ calls: [{ ...call, status: 'completed', sources: [source] }] }],
+      annotations: [{ type: 'url_citation', url_citation: { title: source.title, url: source.url } }],
+    }, 'stop'), '[DONE]')
+  setDraftText('s', '查找资料')
+  assert.ok(sendMessage('s'))
+  const result = await finish()
+  assert.equal(result.status, 'done')
+  const view = buildReplyView(result, false)
+  assert.equal(view.answer.text, '结果')
+  assert.equal(view.searchResults[0].title, source.title)
+  assert.equal(view.searchResults[0].url, source.url)
+  assert.equal(result.blocks.find(b => b.type === 'web_search_tool_result').content[0].snippet, '')
+})
