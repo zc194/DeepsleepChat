@@ -293,7 +293,7 @@ test('search, signed pages and title survive a fresh thinking prefix', async () 
   setDraftText('s', '读链接')
   assert.ok(sendMessage('s'))
   const reply = await finish()
-  assert.equal(requests[0].body.safety_check.level, 'high')
+  assert.equal(requests[0].body.safety_check.level, 'low')
   assert.equal(requests[0].body.tools.length, 2)
   assert.equal(getReplyThinking(reply), '（看完）')
   assert.equal(buildReplyView(reply, false).answer.text, '结果')
@@ -357,6 +357,69 @@ const send = async (text) => {
   assert.equal(result.status, 'done')
   return result
 }
+
+const assertSearchRequest = ({ url, body }, endpoint, search) => {
+  assert.equal(url, endpoint)
+  assert.deepEqual(body.safety_check, { level: 'low' })
+  assert.deepEqual((body.tools ?? []).map(tool => tool.type),
+    search ? ['deepseek_read_url', 'deepseek_web_search'] : [])
+}
+
+for (const fixedPrefix of [false, true]) {
+  test('the globe only toggles tools on ' + (fixedPrefix ? 'Beta' : 'Messages'), async () => {
+    useSettings.setState({ thinking: true, thinkingPrefixEnabled: fixedPrefix })
+    respond = fixedPrefix ? thoughtStream : normalStream
+    const endpoint = fixedPrefix ? beta : normal
+    for (const search of [false, true, false, true]) {
+      initial()
+      settings.setSearch(search)
+      const answer = await send('如何使用 Gemini？')
+      assertSearchRequest(requests.at(-1), endpoint, search)
+      settings.setSearch(!search)
+      regenerateReply('s', answer.id)
+      assert.equal((await finish()).status, 'done')
+      assertSearchRequest(requests.at(-1), endpoint, !search)
+      settings.setSearch(search)
+      assert.ok(editMessage('s', getVisibleMessages(current())[0].id, '请介绍一下 Gemini'))
+      assert.equal((await finish()).status, 'done')
+      assertSearchRequest(requests.at(-1), endpoint, search)
+    }
+    assert.equal(requests.length, 12)
+  })
+}
+
+test('answer and thought continuations keep the original tools with default checks', async () => {
+  for (const savedSearch of [true, false]) {
+    for (const answer of ['已有回答', '']) {
+      initial([user('u'), { ...ai('已有思考', answer), search: savedSearch }])
+      settings.setSearch(!savedSearch)
+      respond = answer ? answerStream : thoughtStream
+      assert.ok(continueReply('s', 'a'))
+      assert.equal((await finish()).status, 'done')
+      assertSearchRequest(requests.at(-1), beta, savedSearch)
+    }
+  }
+})
+
+test('search still honors server refusals on both streaming protocols', async () => {
+  settings.setSearch(true)
+  for (const fixedPrefix of [false, true]) {
+    initial()
+    useSettings.setState({ thinking: true, thinkingPrefixEnabled: fixedPrefix })
+    respond = fixedPrefix
+      ? () => stream(delta({ content: 'partial' }), delta({}, 'content_filter'), '[DONE]')
+      : () => stream(
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'partial' } },
+        { type: 'message_delta', delta: { stop_reason: 'refusal', stop_sequence: null } },
+        { type: 'message_stop' },
+      )
+    const result = await send('测试')
+    assertSearchRequest(requests.at(-1), fixedPrefix ? beta : normal, true)
+    assert.equal(result.stopReason, 'refusal')
+    assert.deepEqual(result.blocks, [])
+    assert.ok(describeReply(result))
+  }
+})
 
 test('real saved system text is exact on normal requests, edits, regeneration and continuation', async () => {
   assert.equal(defaults.memoryEnabled, false)

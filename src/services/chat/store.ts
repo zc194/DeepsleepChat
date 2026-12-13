@@ -45,10 +45,6 @@ import {
 const MODEL: ChatModel = 'deepseek-flash'
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
-/** 普通个人聊天使用 API 默认检查；启用联网时保留原有额外审核。 */
-const safetyCheck = (search: boolean): CreateMessageRequest['safety_check'] => ({
-  level: search ? 'high' : 'low',
-})
 /** 服务端判定 file_id 失效后，重新补传并重发的最多次数（不含首次请求） */
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
@@ -1307,7 +1303,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             model: initial.model ?? MODEL,
             ...buildChatPrompt(messages, allowMemory),
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
-            safety_check: safetyCheck(initial.search ?? false),
+            // 普通对话和前缀续写均使用 API 默认检查。地球按钮只控制联网工具。
+            safety_check: { level: 'low' },
             tools: serverTools(initial.search ?? false),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
           },
