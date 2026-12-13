@@ -936,6 +936,9 @@ export const continueReply = (sessionId: string, messageId: string): boolean => 
     ...(historical ? { id: createId(), createdAt: Date.now(), selectedChildId: undefined } : {}),
     model: MODEL,
     thinking: mode === 'thinking' || mode === 'fresh-thinking',
+    blocks: fresh ? [] : mode === 'thinking'
+      ? previous.blocks.filter((block) => block.type === 'thinking')
+      : previous.blocks,
     search: fresh ? search : previous.search ?? search,
     prefix: true,
     status: 'pending',
@@ -979,10 +982,18 @@ export const retryUpload = (sessionId: string, messageId: string) => {
   ) {
     return
   }
-  const reply: AssistantMessage = { ...previous, status: 'pending', error: undefined }
+  // 上传在第一个增量前失败，原回答的内容就是待恢复的断点。
+  const mode = getContinuationMode(previous, previous.thinking ?? false)
+  const prefix = mode === 'answer' || mode === 'thinking' ? { ...previous, prefix: true } : undefined
+  const reply: AssistantMessage = {
+    ...previous,
+    thinking: mode === 'thinking' || mode === 'fresh-thinking',
+    status: 'pending',
+    error: undefined,
+  }
   updateReply(sessionId, reply)
   persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question })
+  void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question, prefix })
 }
 
 type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
@@ -1239,6 +1250,9 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.add(controller)
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
+  const { thinkingPrefixEnabled, thinkingPrefix } = useSettings.getState()
+  // 每次新请求只取一次设置快照，补传重试复用它。原位续写始终以原回答为准。
+  const seed = !request.prefix && initial.thinking && thinkingPrefixEnabled ? thinkingPrefix : ''
   let reply = initial
   let frame = 0
   const flush = () => {
@@ -1287,7 +1301,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             tools: serverTools(initial.search ?? false),
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
           },
-          controller.signal
+          controller.signal,
+          seed
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
@@ -1304,9 +1319,13 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
             titleRequests.delete(controller)
           }
-          if (prepared.prefix && !initial.thinking && event.type === 'content_block_delta' &&
-              event.delta.type === 'thinking_delta' && event.delta.thinking) {
-            throw new ApiError('protocol', '当前接口未遵循正文续写模式，已停止以保留原内容。')
+          if (prepared.prefix && !initial.thinking && (
+            (event.type === 'content_block_start' && event.content_block.type === 'thinking' &&
+              event.content_block.thinking) ||
+            (event.type === 'content_block_delta' && event.delta.type === 'thinking_delta' &&
+              event.delta.thinking)
+          )) {
+            throw new ApiError('protocol', { key: 'prefixUnexpectedThinking' })
           }
           reply = applyEvent(reply, event, Date.now(), blockIndexes)
           if (document.visibilityState === 'hidden') {

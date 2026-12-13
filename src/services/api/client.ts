@@ -1,5 +1,7 @@
 import { translate, type TranslationMessage } from '../../i18n/index.js'
 import { useSettings, type ChatParams } from '../settings.js'
+import { buildDeepSeekPrefix, DEEPSEEK_BETA_URL, isDeepSeekChatUrl } from './deepseekPrefix.js'
+import { type DeepSeekCall, toolResult, toolStart } from './deepseekTools.js'
 import { readMessageEvent } from './parseEvent.js'
 import { resolveEndpoint, type ResolvedEndpoint } from './providers.js'
 import { readServerSentEvents } from './sse.js'
@@ -10,6 +12,7 @@ import type {
   FilePurpose,
   MessageParam,
   MessageStreamEvent,
+  MessageUsage,
   StopReason,
 } from './types.js'
 
@@ -164,31 +167,23 @@ const hasFile = (body: CreateMessageRequest) =>
 export async function* streamMessage(
   apiKey: string,
   body: CreateMessageRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  fixedThinkingPrefix = ''
 ): AsyncGenerator<MessageStreamEvent> {
   const endpoint = resolveEndpoint()
   const tail = body.messages.at(-1)
-  if (tail?.role === 'assistant') {
-    const official = /^https:\/\/api\.deepseek\.com\/(?:anthropic\/v1\/messages|(?:v1\/|beta\/)?chat\/completions)$/.test(endpoint.chatUrl)
-    const unsignedThinking = tail.content.some((block) => block.type === 'thinking' && !block.signature)
-    // 手工编辑的思考没有服务端签名，使用官方 Chat Completions Beta 的 reasoning_content。
-    if (official && (unsignedThinking || endpoint.protocol === 'openai')) {
-      const plain = body.tools.length === 0 && body.messages.every((message) =>
-        typeof message.content === 'string' || message.content.every((block) =>
-          block.type === 'text' || block.type === 'thinking'
-        )
-      )
-      if (!plain) {
-        throw new ApiError('protocol', '当前思考前缀含联网工具或附件上下文，无法安全转换为 Beta 续写请求。')
-      }
-      yield* streamOpenAiCompatible(apiKey, body, signal, {
-        ...endpoint, chatUrl: 'https://api.deepseek.com/beta/chat/completions',
-      }, true)
-      return
-    }
-    if (unsignedThinking || endpoint.protocol === 'openai') {
-      throw new ApiError('protocol', '当前接口尚未适配该前缀续写模式，请使用支持原生续写的 DeepSeek 官方接口。')
-    }
+  const official = isDeepSeekChatUrl(endpoint.chatUrl)
+  const prefix = official ? buildDeepSeekPrefix(body, fixedThinkingPrefix) : undefined
+  if (prefix) {
+    yield* streamOpenAiCompatible(apiKey, body, signal, {
+      ...endpoint,
+      chatUrl: DEEPSEEK_BETA_URL,
+    }, prefix)
+    return
+  }
+  if (tail?.role === 'assistant' && (official || endpoint.protocol === 'openai' ||
+      tail.content.some((block) => block.type === 'thinking' && !block.signature))) {
+    throw new ApiError('protocol', { key: 'prefixUnsupported' })
   }
   if (endpoint.protocol === 'openai') {
     yield* streamOpenAiCompatible(apiKey, body, signal, endpoint)
@@ -253,13 +248,25 @@ async function* streamAnthropicCompatible(
 
 // ---------------------------------------------------------------- OpenAI 兼容
 
-type OpenAiMessage = { role: 'system' | 'user' | 'assistant'; content: string; prefix?: boolean; reasoning_content?: string }
+type OpenAiMessage = { role: 'system' | 'user' | 'assistant'; content: string }
 
 type OpenAiStreamChunk = {
   choices?: {
-    delta?: { content?: string | null; reasoning_content?: string | null }
+    delta?: {
+      content?: string | null
+      reasoning_content?: string | null
+      title?: string
+      server_tool_calls?: { calls: DeepSeekCall[] }[]
+      annotations?: { type: string; url_citation?: { url: string; title: string } }[]
+    }
+    server_tool_event?: { type: string; call?: DeepSeekCall }
     finish_reason?: string | null
   }[]
+  usage?: {
+    prompt_tokens: number
+    completion_tokens: number
+    prompt_cache_hit_tokens?: number
+  } | null
   error?: { message?: string }
 }
 
@@ -298,30 +305,13 @@ const toOpenAiMessages = (body: CreateMessageRequest): OpenAiMessage[] => {
   return messages
 }
 
-const toDeepSeekPrefixMessages = (body: CreateMessageRequest): OpenAiMessage[] => {
-  const last = body.messages.at(-1)
-  if (last?.role !== 'assistant') {
-    return toOpenAiMessages(body)
-  }
-  const messages = toOpenAiMessages({ ...body, messages: body.messages.slice(0, -1) })
-  const content = last.content.map((block) => block.type === 'text' ? block.text : '').join('')
-  const reasoning = last.content.map((block) => block.type === 'thinking' ? block.thinking : '').join('')
-  messages.push({
-    role: 'assistant',
-    content,
-    prefix: true,
-    ...(reasoning ? { reasoning_content: reasoning } : {}),
-  })
-  return messages
-}
-
 /** 把 OpenAI 的增量流翻译成项目内部使用的事件序列 */
 async function* streamOpenAiCompatible(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
   endpoint: ResolvedEndpoint,
-  deepseekPrefix = false
+  prefix?: ReturnType<typeof buildDeepSeekPrefix>
 ): AsyncGenerator<MessageStreamEvent> {
   const response = await request(endpoint.chatUrl, {
     method: 'POST',
@@ -332,8 +322,7 @@ async function* streamOpenAiCompatible(
     },
     body: JSON.stringify({
       model: endpoint.model,
-      messages: deepseekPrefix ? toDeepSeekPrefixMessages(body) : toOpenAiMessages(body),
-      ...(deepseekPrefix ? { thinking: body.thinking, safety_check: body.safety_check } : {}),
+      ...(prefix?.request ?? { messages: toOpenAiMessages(body) }),
       stream: true,
       ...chatParamBody(useSettings.getState().chatParams),
     }),
@@ -354,20 +343,18 @@ async function* streamOpenAiCompatible(
     },
   } as MessageStreamEvent
 
-  const openBlocks = new Map<'thinking' | 'text', number>()
+  // 思考在正文开始时结束计时。前缀只补到第一个思考块，不写进正文或下一段思考。
+  let seed = prefix?.seed ?? ''
   let nextIndex = 0
-  const openBlock = (kind: 'thinking' | 'text'): number => {
-    const existing = openBlocks.get(kind)
-    if (existing !== undefined) {
-      return existing
-    }
-    const index = nextIndex++
-    openBlocks.set(kind, index)
-    return index
-  }
-
+  let thinkingIndex: number | undefined
+  let textIndex: number | undefined
+  let title: string | undefined
+  let usage: MessageUsage | undefined
   let stopReason: StopReason | undefined
   let completed = false
+  let received = false
+  const startedTools = new Set<string>()
+
   for await (const { data } of readServerSentEvents(response.body, signal)) {
     if (data === '[DONE]') {
       completed = true
@@ -377,12 +364,16 @@ async function* streamOpenAiCompatible(
     try {
       payload = JSON.parse(data) as OpenAiStreamChunk
     } catch {
+      if (prefix) {
+        throw new ApiError('protocol', { key: 'prefixInterrupted' })
+      }
       continue
     }
     if (payload.error?.message) {
       throw new ApiError('stream', payload.error.message)
     }
-    const reason = payload.choices?.[0]?.finish_reason
+    const choice = payload.choices?.[0]
+    const reason = choice?.finish_reason
     if (reason === 'content_filter') {
       stopReason = 'refusal'
     } else if (reason === 'length') {
@@ -391,55 +382,110 @@ async function* streamOpenAiCompatible(
       stopReason = 'end_turn'
     } else if (reason === 'tool_calls') {
       stopReason = 'tool_use'
+    } else if (prefix && (reason === 'aborted' || reason === 'insufficient_system_resource')) {
+      throw new ApiError('interrupted', { key: 'prefixInterrupted' })
     }
-    const delta = payload.choices?.[0]?.delta
-    if (!delta) {
-      continue
-    }
-    if (delta.reasoning_content) {
-      const fresh = !openBlocks.has('thinking')
-      const index = openBlock('thinking')
-      if (fresh) {
+
+    const delta = choice?.delta
+    const tool = prefix && choice?.server_tool_event
+    if (delta?.reasoning_content) {
+      if (prefix?.hasAnswer) {
+        throw new ApiError('protocol', { key: 'prefixUnexpectedThinking' })
+      }
+      if (thinkingIndex === undefined) {
+        thinkingIndex = nextIndex++
         yield {
           type: 'content_block_start',
-          index,
-          content_block: { type: 'thinking', thinking: '' },
-        } as MessageStreamEvent
+          index: thinkingIndex,
+          content_block: { type: 'thinking', thinking: seed, signature: '' },
+        }
+        seed = ''
       }
+      received = true
       yield {
         type: 'content_block_delta',
-        index,
+        index: thinkingIndex,
         delta: { type: 'thinking_delta', thinking: delta.reasoning_content },
-      } as MessageStreamEvent
-    }
-    if (delta.content) {
-      const fresh = !openBlocks.has('text')
-      const index = openBlock('text')
-      if (fresh) {
-        yield {
-          type: 'content_block_start',
-          index,
-          content_block: { type: 'text', text: '' },
-        } as MessageStreamEvent
       }
+    }
+    if (thinkingIndex !== undefined && (delta?.content || tool)) {
+      yield { type: 'content_block_stop', index: thinkingIndex }
+      thinkingIndex = undefined
+    }
+    if (tool?.type === 'call_started' && tool.call && !startedTools.has(tool.call.id)) {
+      startedTools.add(tool.call.id)
+      yield { type: 'content_block_start', index: nextIndex++, content_block: toolStart(tool.call) }
+    }
+    if (prefix) {
+      title = delta?.title ?? title
+      if (payload.usage) {
+        const cached = payload.usage.prompt_cache_hit_tokens ?? 0
+        usage = {
+          input_tokens: payload.usage.prompt_tokens - cached,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: cached,
+          output_tokens: payload.usage.completion_tokens,
+        }
+      }
+      for (const step of delta?.server_tool_calls ?? []) {
+        for (const call of step.calls) {
+          if (!startedTools.has(call.id)) {
+            startedTools.add(call.id)
+            yield { type: 'content_block_start', index: nextIndex++, content_block: toolStart(call) }
+          }
+          yield { type: 'content_block_start', index: nextIndex++, content_block: toolResult(call) }
+        }
+      }
+    }
+    if (delta?.content) {
+      if (textIndex === undefined) {
+        textIndex = nextIndex++
+        yield { type: 'content_block_start', index: textIndex, content_block: { type: 'text', text: '' } }
+      }
+      received = true
       yield {
         type: 'content_block_delta',
-        index,
+        index: textIndex,
         delta: { type: 'text_delta', text: delta.content },
-      } as MessageStreamEvent
+      }
+    }
+    if (prefix && textIndex !== undefined) {
+      for (const annotation of delta?.annotations ?? []) {
+        if (annotation.type === 'url_citation' && annotation.url_citation) {
+          const { url, title: label } = annotation.url_citation
+          yield {
+            type: 'content_block_delta',
+            index: textIndex,
+            delta: { type: 'citations_delta', citation: {
+              type: 'web_search_result_location', url, title: label, cited_text: '', encrypted_index: '',
+            } },
+          }
+        }
+      }
     }
   }
 
-  for (const index of openBlocks.values()) {
-    yield { type: 'content_block_stop', index } as MessageStreamEvent
+  signal.throwIfAborted()
+  if (prefix && !completed && !stopReason) {
+    throw new ApiError('interrupted', { key: 'prefixInterrupted' })
+  }
+  if (prefix && !received && stopReason !== 'refusal' && !startedTools.size) {
+    throw new ApiError('protocol', { key: 'prefixEmpty' })
+  }
+  if (thinkingIndex !== undefined) {
+    yield { type: 'content_block_stop', index: thinkingIndex }
+  }
+  if (textIndex !== undefined) {
+    yield { type: 'content_block_stop', index: textIndex }
   }
   if (stopReason) {
-    yield { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null } }
+    yield {
+      type: 'message_delta',
+      delta: { stop_reason: stopReason, stop_sequence: null, title },
+      usage,
+    }
   }
-  if (deepseekPrefix && !completed && !stopReason) {
-    throw new ApiError('interrupted', '')
-  }
-  yield { type: 'message_stop' } as MessageStreamEvent
+  yield { type: 'message_stop' }
 }
 
 // ---------------------------------------------------------------- 非流式补全

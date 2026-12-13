@@ -61,7 +61,7 @@ export type FileErrorCode = 'fileIdMissing' | 'fileDataMissing' | 'invalidFileId
 const FILE_ERROR_PATTERNS: ReadonlyArray<readonly [FileErrorCode, RegExp]> = [
   ['fileIdMissing', /file_ids do not exist or are not created under your account/i],
   ['fileDataMissing', /file data not found for file_id/i],
-  ['invalidFileId', /\.source\.file_id: invalid file_id/i],
+  ['invalidFileId', /\.file_id: invalid file_id/i],
 ]
 
 /**

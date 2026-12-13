@@ -1,12 +1,72 @@
 import { useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { addMemory, clearMemories, removeMemory } from '../../services/memory.js'
-import { setCustomInstructions, setMemoryEnabled, useSettings } from '../../services/settings.js'
+import {
+  DEFAULT_THINKING_PREFIX,
+  setCustomInstructions,
+  setMemoryEnabled,
+  setThinkingPrefix,
+  setThinkingPrefixEnabled,
+  useSettings,
+} from '../../services/settings.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
 import { IconCloseOutline16 } from '../base/icons.js'
 import { showToast } from '../base/toastState.js'
 import styles from './Settings.module.css'
+
+const ThinkingPrefixSetting = () => {
+  const t = useTranslate()
+  const enabled = useSettings((state) => state.thinkingPrefixEnabled)
+  const prefix = useSettings((state) => state.thinkingPrefix)
+  const [draft, setDraft] = useState(prefix)
+
+  return (
+    <div className={styles.cell}>
+      <div className={styles.row}>
+        <div className={styles.text}>
+          <div className={styles.label}>{t('thinkingPrefixLabel')}</div>
+        </div>
+        <label className={styles.switch}>
+          <input
+            type="checkbox"
+            aria-label={t('thinkingPrefixLabel')}
+            checked={enabled}
+            onChange={(event) => setThinkingPrefixEnabled(event.target.checked)}
+          />
+          <span className={styles.switchTrack} />
+        </label>
+      </div>
+      <div className={styles.description}>{t('thinkingPrefixDesc')}</div>
+      {enabled ? (
+        <div className={styles.memoryAdd}>
+          <input
+            className={styles.input}
+            aria-label={t('thinkingPrefixText')}
+            placeholder={DEFAULT_THINKING_PREFIX}
+            value={draft}
+            onChange={(event) => {
+              setDraft(event.target.value)
+              setThinkingPrefix(event.target.value)
+            }}
+            onBlur={() => setDraft(prefix)}
+          />
+          <Button
+            variant="outlined"
+            size="m"
+            disabled={draft === DEFAULT_THINKING_PREFIX}
+            onClick={() => {
+              setDraft(DEFAULT_THINKING_PREFIX)
+              setThinkingPrefix(DEFAULT_THINKING_PREFIX)
+            }}
+          >
+            {t('thinkingPrefixReset')}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  )
+}
 
 /**
  * 个性化：
@@ -58,6 +118,8 @@ export const PersonalSettings = () => {
           </div>
         </div>
       </div>
+
+      <ThinkingPrefixSetting />
 
       <div className={styles.cell}>
         <div className={styles.row}>

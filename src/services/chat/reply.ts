@@ -168,7 +168,8 @@ export const getReplyThinking = (reply: AssistantMessage) =>
   reply.blocks.map((block) => (block.type === 'thinking' ? block.thinking : '')).join('')
 
 export const canEditReply = (reply: AssistantMessage): boolean =>
-  (reply.status === 'done' || reply.status === 'stopped') &&
+  (reply.status === 'done' || reply.status === 'stopped' ||
+    (reply.status === 'error' && Boolean(getReplyText(reply).trim() || getReplyThinking(reply).trim()))) &&
   reply.stopReason !== 'refusal' &&
   reply.stopReason !== 'tool_use' &&
   !reply.blocks.some((block) => block.type === 'image' || (block.type === 'text' && block.isTemplate))
@@ -217,17 +218,14 @@ const toUserParam = (
 }
 
 /**
- * assistant 的内容块按历史与续写场景转换：
- * - 历史思考及其签名不回传；开启思考时续写只保留本轮非空白思考及其签名；
+ * 转换历史消息。历史思考及其签名不回传。
  * - 文本块去掉 citations（服务端忽略）。相邻文本直接拼接，被思考或工具隔开的文本用空行连接；
  *   省略历史思考后仍保留其前后正文的空行；
  * - 工具调用和结果只保留 kind 为 read_link 的块，其他历史工具块不回传；
  * - 阅读链接结果原样回传，保留 signature：服务端解密后将页面拼回该轮提问末尾；
  */
 const toAssistantParam = (
-  { blocks }: AssistantMessage,
-  prefix = false,
-  thinking = false
+  { blocks }: AssistantMessage
 ): Extract<MessageParam, { role: 'assistant' }> => {
   const content: AssistantBlockParam[] = []
   // 成功阅读的网页靠签名恢复正文；缺少有效签名时，调用与结果都不回传。
@@ -244,10 +242,6 @@ const toAssistantParam = (
   /** 正在拼接的文本块；遇到任何非文本块（含不回传的思考块）就结束 */
   let text: TextBlockParam | null = null
   for (const block of blocks) {
-    // 空思考不改变续写位置，也不应把两段正文隔开，导致后端额外插入空行。
-    if (prefix && block.type === 'thinking' && !block.thinking.trim()) {
-      continue
-    }
     if (block.type === 'text') {
       if (text) {
         text.text += block.text
@@ -262,11 +256,7 @@ const toAssistantParam = (
       continue
     }
     text = null
-    if (prefix && thinking && block.type === 'thinking') {
-      // 续写保留本轮思考，历史轮次的思考省略。
-      const { type, thinking, signature } = block
-      content.push({ type, thinking, signature: signature ?? '' })
-    } else if (
+    if (
       block.type === 'server_tool_use' &&
       block.kind === 'read_link' &&
       !unsignedReadLinks.has(block.id)
@@ -361,16 +351,17 @@ export const toRequestMessages = (
   appendReminder(latestReminder)
   messages.push(toUserParam(pending ? mergeUsers(pending, question) : question, generatedImages))
   if (prefix?.prefix) {
-    const assistant = toAssistantParam(prefix, true, thinking)
-    // 没有非空白正文或有效思考时直接重发原问题，避免服务端拒绝空 Prefill。
-    if (
-      assistant.content.some(
-        (block) =>
-          (block.type === 'text' && block.text.trim()) ||
-          (block.type === 'thinking' && block.thinking.trim())
+    // 仅用 trim 判断落点，实际请求逐字保留缩进、空格和换行。旧思考留在界面。
+    const text = getReplyText(prefix)
+    if (text.trim()) {
+      messages.push({ role: 'assistant', content: [{ type: 'text', text }] })
+    } else if (thinking && getReplyThinking(prefix).trim()) {
+      const content = prefix.blocks.flatMap((block): AssistantBlockParam[] =>
+        block.type === 'thinking' && block.thinking
+          ? [{ type: 'thinking', thinking: block.thinking, signature: block.signature ?? '' }]
+          : []
       )
-    ) {
-      messages.push(assistant)
+      messages.push({ role: 'assistant', content })
     }
   }
   return messages

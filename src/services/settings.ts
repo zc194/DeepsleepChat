@@ -5,6 +5,8 @@ import { normalizeLocation, type UserLocation } from './location.js'
 
 export type Locale = 'zh-CN' | 'en-US'
 
+export const DEFAULT_THINKING_PREFIX = '（'
+
 /** 主题偏好；默认跟随系统 */
 export type ThemePreference = 'light' | 'dark' | 'system'
 
@@ -64,6 +66,8 @@ type Settings = {
   location: UserLocation | null
   ttsVoice: TtsVoice
   thinking: boolean
+  thinkingPrefixEnabled: boolean
+  thinkingPrefix: string
   search: boolean
   siderCollapsed: boolean
   /** 用户指令（自定义系统提示词），始终拼在系统提示词里 */
@@ -105,6 +109,8 @@ const KEYS = {
   themePreference: 'chat-demo:theme-preference',
   ttsVoice: 'chat-demo:tts-voice',
   thinking: 'chat-demo:thinking',
+  thinkingPrefixEnabled: 'chat-demo:thinking-prefix-enabled',
+  thinkingPrefix: 'chat-demo:thinking-prefix',
   search: 'chat-demo:search',
   siderCollapsed: 'chat-demo:sider-collapsed',
   customInstructions: 'chat-demo:custom-instructions',
@@ -336,6 +342,8 @@ export const useSettings = create<Settings>(() => {
     themePreference: initialThemePreference(),
     ttsVoice: initialTtsVoice(),
     thinking: read(KEYS.thinking) === 'true',
+    thinkingPrefixEnabled: read(KEYS.thinkingPrefixEnabled) === 'true',
+    thinkingPrefix: read(KEYS.thinkingPrefix) ?? DEFAULT_THINKING_PREFIX,
     search: read(KEYS.search) === 'true',
     siderCollapsed: read(KEYS.siderCollapsed) === 'true',
     customInstructions: read(KEYS.customInstructions) ?? '',
@@ -377,6 +385,17 @@ export const setApiKey = (apiKey: string | null) => {
 export const setThinking = (thinking: boolean) => {
   write(KEYS.thinking, String(thinking))
   useSettings.setState({ thinking })
+}
+
+export const setThinkingPrefixEnabled = (thinkingPrefixEnabled: boolean) => {
+  write(KEYS.thinkingPrefixEnabled, String(thinkingPrefixEnabled))
+  useSettings.setState({ thinkingPrefixEnabled })
+}
+
+export const setThinkingPrefix = (value: string) => {
+  const thinkingPrefix = value.trim() ? value : DEFAULT_THINKING_PREFIX
+  write(KEYS.thinkingPrefix, thinkingPrefix)
+  useSettings.setState({ thinkingPrefix })
 }
 
 export const setSearch = (search: boolean) => {
